@@ -19,7 +19,7 @@ const tool = 'inline: tool test';
 const busy = 'keep the main turn open';
 const cancelled = 'inline: please cancel';
 
-test('independent child, tool-free inline stream, cancellation, follow-up and offline resume', { timeout: 80000 }, async t => {
+for (const mode of ['regular', 'fullscreen']) test(`${mode}: inline panel during work, reader, independent child and offline follow-up`, { timeout: 80000 }, async t => {
   const temp = mkdtempSync(join(tmpdir(), 'sl-'));
   const cwd = join(temp, 'work');
   const agent = join(temp, 'agent');
@@ -55,7 +55,8 @@ test('independent child, tool-free inline stream, cancellation, follow-up and of
         function: { name: 'write', arguments: JSON.stringify({ path, content: 'test output' }) } }] }, 'tool_calls');
     } else {
       const reply = value === busy ? 'main completed' : message.tool_call_id === 'write-side' ? answer :
-        value.endsWith(first) ? 'first inline answer' : value.endsWith(second) ? 'second inline answer' : 'normal answer';
+        value.endsWith(first) ? 'first inline answer' : value.endsWith(second) ?
+          '**second inline answer**\n\n```js\nconst sum = 7;\n```\n\n' + Array.from({ length: 90 }, (_, n) => `row ${100 + n}`).join('\n') : 'normal answer';
       emit({ role: 'assistant', content: reply }, 'stop');
     }
     res.end('data: [DONE]\n\n');
@@ -94,7 +95,9 @@ test('independent child, tool-free inline stream, cancellation, follow-up and of
     }
     assert.fail(label + '\n' + capture(pane));
   }
-  const parent = tmux('new-session', '-d', '-x', '156', '-y', '50', '-c', cwd, '-P', '-F', '#{pane_id}', 'pi', '--tui-mode', 'regular', '--no-mcp');
+  const parent = tmux('new-session', '-d', '-x', '156', '-y', '50', '-c', cwd, '-P', '-F', '#{pane_id}', 'pi', '--tui-mode', mode, '--no-mcp');
+  const screen = () => tmux('capture-pane', '-pt', parent);
+  const key = data => tmux('send-keys', '-t', parent, data);
   await until(() => capture(parent).includes('stub'), 'parent start', parent);
   send(parent, 'ordinary?');
   await until(() => main()?.entries.some(e => content(e.message) === 'normal answer'), 'parent answer', parent);
@@ -102,22 +105,73 @@ test('independent child, tool-free inline stream, cancellation, follow-up and of
   send(parent, busy);
   await until(() => count(busy), 'main request', parent);
   send(parent, '/iside ' + first);
-  await until(() => capture(parent).includes('first inline answer'), 'inline answer during main request', parent);
+  await until(() => screen().includes('first inline answer'), 'inline answer during main request', parent);
+  assert.match(screen(), /╭─ inline: what changed\?.*╮[\s\S]*│ first inline answer.*│[\s\S]*╰─ Esc close .*╯/);
   send(parent, '/iside ' + cancelled);
-  await until(() => capture(parent).includes('waiting for cancel'), 'streamed delta', parent);
-  tmux('send-keys', '-t', parent, 'Escape');
-  await until(() => !capture(parent).includes('waiting for cancel'), 'cancel inline', parent);
+  await until(() => screen().includes('waiting for cancel'), 'streamed delta', parent);
+  assert.match(screen(), /╭─ .+ inline: please cancel[\s\S]*╰─ Esc stop/);
+  key('Escape');
+  await until(() => screen().includes('stopped · Esc close'), 'stop inline only', parent);
+  key('Escape'); await delay(100);
+  assert.match(screen(), /waiting for cancel[\s\S]*stopped · Esc close/);
+  await delay(510);
+  key('Escape');
+  await until(() => !screen().includes('waiting for cancel'), 'close stopped answer', parent);
+  key('Escape'); await delay(100);
+  assert.ok(!main().entries.some(e => e.message?.stopReason === 'aborted'));
   cancelHold.resolve();
   send(parent, '/iside ' + second);
-  await until(() => capture(parent).includes('second inline answer'), 'second answer', parent);
+  await until(() => screen().includes('second inline answer'), 'second answer', parent);
   const history = content(requests.at(-1).messages.at(-1));
   assert.ok(history.includes(first) && history.includes('first inline answer') && !history.includes(cancelled));
+  const panel = screen().match(/╭─ inline: why\?.*╮[\s\S]*?╰─ Esc close .*╯/)?.[0];
+  assert.ok(panel && panel.split('\n').length <= 25, screen());
+  assert.match(panel, /after: inline: what changed\?[\s\S]*second inline answer[\s\S]*const sum = 7;[\s\S]*↓ .*more lines · ctrl\+o/);
+  assert.doesNotMatch(panel, /\*\*second|row 189/);
+  if (mode === 'fullscreen') {
+    const y = screen().split('\n').findIndex(l => l.includes('row 100')) + 1;
+    assert.ok(y > 0 && panel.includes('✕'));
+    tmux('send-keys', '-lt', parent, `\x1b[<65;6;${y}M`);
+    await until(() => screen().includes('│ ↑ '), 'wheel over panel', parent);
+  }
+  // Submit neither the current draft nor an interrupt if the reader is
+  // opened and dismissed in a single terminal read.
+  tmux('send-keys', '-lt', parent, 'draft-kept-here');
+  await until(() => screen().includes('draft-kept-here'), 'editor draft', parent);
+  tmux('send-keys', '-H', '-t', parent, '0f', '0d');
+  tmux('send-keys', '-lt', parent, '--', '-intact');
+  await until(() => screen().includes('draft-kept-here-intact'), 'Enter stays in reader', parent);
+  key('C-u');
+  await until(() => !screen().includes('draft-kept-here'), 'clear editor draft', parent);
+  // Fullscreen checks viewport shortcuts before extension listeners.
+  // Page Down in the same read must reach the reader before its first paint.
+  tmux('send-keys', '-H', '-t', parent, '0f', '1b', '5b', '36', '7e');
+  await until(() => /╭─ iside [\s\S]*row 14[0-9]/.test(screen()), 'page before first frame', parent);
+  key('End');
+  await until(() => screen().includes('row 189'), 'end of long answer', parent);
+  key('C-o');
+  await until(() => !screen().includes('╭─ iside '), 'toggle reader', parent);
   send(parent, '/iside');
-  await until(() => capture(parent).includes('Esc close'), 'history reader', parent);
-  tmux('send-keys', '-t', parent, 'Escape');
-  await until(() => !capture(parent).includes('Esc close'), 'close reader', parent);
+  await until(() => screen().includes('╭─ iside '), 'history reader', parent);
+  key('Home');
+  await until(() => screen().includes('first inline answer'), 'first answer', parent);
+  key('Escape');
+  await until(() => !screen().includes('╭─ iside '), 'close reader', parent);
+  key('Escape'); await delay(100);
+  assert.match(screen(), /╭─ inline: why\?/);
   send(parent, '/iside ' + tool);
   await until(() => capture(parent).includes('cannot run tools'), 'tool refusal', parent);
+  if (mode === 'fullscreen') {
+    // With no inline panel behind the reader, a repeated Escape must
+    // still be consumed after clicking the editor below the overlay.
+    send(parent, '/iside');
+    await until(() => screen().includes('╭─ iside '), 'reader without a panel', parent);
+    const row = screen().split('\n').findIndex(line => line.includes('Working')) + 2;
+    assert.ok(row > 45 && row < 50, screen());
+    tmux('send-keys', '-lt', parent, `\x1b[<0;3;${row}M\x1b[<0;3;${row}m\x1b[27u\x1b[27u`);
+    await until(() => !screen().includes('╭─ iside '), 'reader after editor click', parent);
+    assert.ok(!main().entries.some(e => e.message?.stopReason === 'aborted'));
+  }
   for (const query of [first, cancelled, second, tool]) {
     const r = requests.filter(r => content(r.messages.at(-1)).endsWith(query));
     assert.equal(r.length, 1);
@@ -136,7 +190,7 @@ test('independent child, tool-free inline stream, cancellation, follow-up and of
   assert.equal(readFileSync(join(cwd, 'side.txt'), 'utf8'), 'test output');
   assert.equal(count(question), 1);
   assert.equal(count(answer), 0);
-  assert.doesNotMatch(JSON.stringify(sessions()), /inline:|first inline answer|second inline answer|waiting for cancel/);
+  assert.doesNotMatch(JSON.stringify(sessions()), /inline:|first inline answer|second inline answer|waiting for cancel|draft-kept-here/);
   assert.ok(!readdirSync(sessionDir).some(s => s.endsWith('sidelane-prompt')));
   send(pane, '/reload');
   await until(() => /reloaded|reload complete/i.test(capture(pane)), 'child reload', pane);

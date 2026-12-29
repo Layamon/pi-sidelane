@@ -89,7 +89,9 @@ test('Esc aborts only the inline stream, stale completion cannot replace the nex
   assert.equal(h.key('x'), undefined);
   assert.deepEqual(h.key('\x1b'), { consume: true });
   assert.ok(h.requests[0].options.signal.aborted);
-  assert.equal(h.key('\x1b'), undefined);
+  assert.match(h.view(), /partial text[\s\S]*stopped/i);
+  assert.deepEqual(h.key('\x1b'), { consume: true });
+  assert.match(h.view(), /partial text/);
   await h.ask('two'); await until(() => h.view().includes('second reply'));
   finish(assistant('stale reply')); await tick();
   assert.match(h.view(), /second reply/);

@@ -22,8 +22,10 @@ Reload Pi when idle. Install for the current user, not just a single invocation 
 
 ## Inline questions
 
-- `/iside <question>` streams a short preview above the editor. Follow up with another `/iside`. A trailing `?` on ordinary input does not change its destination.
-- `/iside` opens the recent exchange. Scroll with arrows or Page Up/Down. Esc closes the reader; during generation Esc cancels just the inline request. `/iside --clear` cancels and forgets the thread.
+- `/iside <question>` opens a bordered panel above the editor. The title shows the question, and the answer streams as Markdown. Follow up with another `/iside <question>`. A trailing `?` on ordinary input does not change its destination.
+- While the main agent works, the panel uses at most half the terminal height. It follows the stream, then shows the beginning of the answer unless you scrolled away. When the answer exceeds the preview or more text arrived just before you stopped it, press **Ctrl+O** (or your configured tool expansion key) to open the reader. If the key is unbound, use `/iside` without arguments.
+- `/iside` opens the thread at the latest question. Scroll with arrows, Page Up/Down, Home or End. Esc, Enter, `q` or the expansion key closes the reader. Typing other text returns it to the editor without submitting it. In fullscreen mode, scroll either view with the mouse wheel, click the line count to expand or click ✕ to dismiss.
+- With the editor focused, **Esc** stops just the inline answer and holds the last preview in place. Open the reader to see any text that arrived before the next refresh. Press Esc again to close the panel. Rapid repeats within 500 ms are ignored so they don't interrupt the main task. A stopped answer isn't used in follow-ups. `/iside --clear` cancels and forgets the thread.
 - An inline question makes a separate, billable request to the selected model with the current reasoning setting. Sidelane supplies **no tools**, does not run an agent loop and rejects a returned tool call. A tool-free answer cannot verify the current state of your machine.
 - The request quotes selected text from the effective session projection, including recent tool output and summaries, plus earlier inline questions and answers. It does not replay the main system prompt, tool arguments, hidden reasoning or images as separate inputs. Long text is clipped. A summary or log can itself contain sensitive data. Use only a model you trust with that context.
 - The eight most recent completed exchanges stay in memory, outside the main transcript. Changing branches or reloading clears the thread. Usage, when available, is recorded separately while idle. No cache hit or cost reduction is assumed.
@@ -47,8 +49,8 @@ npm test
 npm run test:tmux
 ```
 
-The last test requires Pi and tmux. It uses a private tmux socket, a disposable workspace, synthetic sessions and a loopback model stub. It checks streaming and cancellation while the main turn is busy, a model returning an unexpected tool call, normal tools in the child, and follow-up delivery after a restart. It does not contact a live model. Do not include real sessions, private logs or credentials in test fixtures or bug reports.
+The last test requires Pi and tmux. It uses a private tmux socket, a disposable workspace, synthetic sessions and a loopback model stub. It checks the panel, reader, streaming and cancellation in regular and fullscreen modes while the main turn is busy, a model returning an unexpected tool call, normal tools in the child, and follow-up delivery after a restart. It does not contact a live model. Do not include real sessions, private logs or credentials in test fixtures or bug reports.
 
 ## License
 
-[MIT](LICENSE). The branch-copy and local message workflows and integration tests are adapted from [pi-aside](https://github.com/purboo/pi-aside) and its local extensions. Sidelane runs independently; it does not load pi-aside.
+[MIT](LICENSE). The panel interactions, branch-copy and local message workflows and integration tests are adapted from [pi-aside](https://github.com/purboo/pi-aside) and its local extensions. Sidelane runs independently; it does not load pi-aside.

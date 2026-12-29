@@ -1,47 +1,30 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { questionContext, type Exchange } from "./question.ts";
+import { getKeybindings, isKeyRelease, matchesKey, type KeybindingsManager, type TUI } from "@earendil-works/pi-tui";
+import { answerPanel, clean, reader, type Reply } from "./panel.ts";
+import { questionContext } from "./question.ts";
 
 const widget = "sidelane:inline";
-const clean = (s: string) => stripTerminalSequences(s).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, " ");
 
-async function read(ctx: ExtensionContext, turns: Exchange[]) {
-	if (!turns.length) return ctx.ui.notify("Ask with /iside <question>.", "info");
-	const history = turns.map(t => `› ${clean(t.question)}\n\n${clean(t.answer)}`).join("\n\n");
-	if (ctx.mode !== "tui") return ctx.ui.notify(history, "info");
-	await ctx.ui.custom<void>((tui, theme, _keys, done) => {
-		let top = Infinity, end = 0, height = 1, prevWidth = 0;
-		let lines: string[] = [];
-		return {
-			render(width) {
-				if (width !== prevWidth) {
-					lines = wrapTextWithAnsi(history, Math.max(1, width));
-					prevWidth = width;
-				}
-				height = Math.max(1, tui.terminal.rows - 5);
-				end = Math.max(0, lines.length - height);
-				top = Math.min(top, end);
-				const title = `iside · ${top + 1}–${Math.min(lines.length, top + height)}/${lines.length} · ↑↓ PgUp PgDn · Esc close`;
-				return [theme.fg("accent", truncateToWidth(title, width)), ...lines.slice(top, top + height)];
-			},
-			handleInput(data) {
-				if (matchesKey(data, "escape") || matchesKey(data, "enter") || data === "q") return done();
-				if (matchesKey(data, "up")) top--;
-				if (matchesKey(data, "down")) top++;
-				if (matchesKey(data, "pageUp")) top -= height;
-				if (matchesKey(data, "pageDown")) top += height;
-				if (matchesKey(data, "home")) top = 0;
-				if (matchesKey(data, "end")) top = end;
-				top = Math.max(0, Math.min(top, end));
-				tui.requestRender();
-			},
-			invalidate() { prevWidth = 0; },
-		};
-	});
+// Pi 1.12 exposes focus on its renderers, not on the common TUI interface.
+// Leave dialogs, selectors, and the editor's autocomplete in charge of Esc.
+type Editor = { actionHandlers?: unknown; isShowingAutocomplete?(): boolean; keybindings?: KeybindingsManager };
+function editor(tui: TUI): Editor | undefined {
+	const ui = tui as TUI & { getFocusedComponent?(): Editor | null };
+	if (!ui.getFocusedComponent) return ui.hasOverlay() ? undefined : {};
+	const target = ui.getFocusedComponent();
+	if (target?.actionHandlers instanceof Map && !target.isShowingAutocomplete?.()) return target;
 }
 
 export function registerInline(pi: ExtensionAPI) {
-	let turns: Exchange[] = [];
+	let turns: Reply[] = [];
+	// A stopped stream remains readable, but is never used as an answer
+	// in a later request. Only completed exchanges enter turns.
+	let partial: Reply | undefined;
+	let panel: ReturnType<typeof answerPanel> | undefined;
+	let tui: TUI | undefined;
+	let timer: ReturnType<typeof setInterval> | undefined;
+	let closeReader: (() => void) | undefined;
+	let escAt = -Infinity;
 	let scope = "";
 	let pending: AbortController | undefined;
 	let detach: (() => void) | undefined;
@@ -52,16 +35,60 @@ export function registerInline(pi: ExtensionAPI) {
 		return JSON.stringify([sm.getSessionId(), ctx.model?.provider, ctx.model?.id,
 			sm.getBranch().filter(e => e.type === "context_edit").map(e => e.id)]);
 	}
+	function endAnimation() {
+		clearInterval(timer);
+		timer = undefined;
+		tui?.requestRender();
+	}
 	function stop() {
 		const request = pending;
 		pending = undefined;
+		if (partial) partial.state = "stopped";
 		request?.abort();
+		endAnimation();
+	}
+	function hide(ctx: ExtensionContext) {
+		panel = undefined;
+		if (ctx.mode === "tui") ctx.ui.setWidget(widget, undefined);
 	}
 	function reset(ctx: ExtensionContext) {
+		closeReader?.();
 		stop();
+		hide(ctx);
+		tui = undefined;
+		partial = undefined;
+		escAt = -Infinity;
 		turns = [];
 		scope = "";
-		if (ctx.hasUI) ctx.ui.setWidget(widget, undefined);
+	}
+	function read(ctx: ExtensionContext) {
+		if (closeReader) return;
+		if (scope !== identity(ctx)) return reset(ctx);
+		const visible = partial ? [...turns, partial] : turns;
+		if (!visible.length) return ctx.ui.notify("Ask with /iside <question>.", "info");
+		if (ctx.mode !== "tui") {
+			return ctx.ui.notify(visible.map(t => `› ${clean(t.question)}\n\n${clean(t.answer)}`).join("\n\n"), "info");
+		}
+		const ui = tui;
+		const target = ui && editor(ui);
+		if (!ui || !target) return;
+		try {
+			// Mount synchronously. Fullscreen checks viewport keys before
+			// extension listeners, even within the same read as the opener.
+			// This is our own overlay; reset closes it on reload or navigation.
+			const close = (text?: string, escape = false) => {
+				if (closeReader !== close) return;
+				if (escape) escAt = Date.now();
+				closeReader = undefined;
+				handle.hide();
+				if (text && editor(ui)) ctx.ui.pasteToEditor(text);
+			};
+			const overlay = reader(ui, ctx.ui.theme, target.keybindings ?? getKeybindings(), visible, close);
+			const handle = ui.showOverlay(overlay, { width: "90%", maxHeight: "85%", anchor: "center" });
+			closeReader = close;
+		} catch {
+			ctx.ui.notify("Could not open the inline reader.", "warning");
+		}
 	}
 	function flush(ctx: ExtensionContext) {
 		// Appending accounting changes the leaf. Don't invalidate an active cut.
@@ -70,13 +97,30 @@ export function registerInline(pi: ExtensionAPI) {
 	}
 	pi.on("agent_settled", (_, ctx) => flush(ctx));
 	pi.on("session_tree", (_, ctx) => reset(ctx));
+	pi.on("model_select", (_, ctx) => reset(ctx));
 	pi.on("session_start", (_, ctx) => {
 		detach?.();
 		reset(ctx);
 		if (ctx.mode === "tui") detach = ctx.ui.onTerminalInput(data => {
-			if (pending && matchesKey(data, "escape")) {
-				stop();
-				ctx.ui.setWidget(widget, undefined);
+			if (!tui || closeReader || isKeyRelease(data)) return;
+			const escape = matchesKey(data, "escape");
+			if (!escape && !panel?.expandable) return;
+			const target = editor(tui);
+			if (!target) return;
+			if (escape) {
+				const now = Date.now();
+				// Even after closing, a held or doubled Esc must not reach Pi's
+				// main interrupt handler. A fresh press belongs to Pi again.
+				if (now - escAt >= 500) {
+					if (!panel) return;
+					if (pending) stop();
+					else hide(ctx);
+				}
+				escAt = now;
+				return { consume: true };
+			}
+			if ((target.keybindings ?? getKeybindings()).matches(data, "app.tools.expand")) {
+				read(ctx);
 				return { consume: true };
 			}
 		});
@@ -91,26 +135,23 @@ export function registerInline(pi: ExtensionAPI) {
 
 	async function ask(ctx: ExtensionContext, question: string, request: AbortController) {
 		const model = ctx.model!;
-		let answer = "";
-		let lastRender = 0;
-		function show(working: boolean) {
-			if (ctx.mode !== "tui") {
-				if (!working) ctx.ui.notify(clean(answer), "info");
-				return;
-			}
-			const preview = clean(answer.slice(-3000));
-			const heading = `iside · ${working ? "Esc to cancel" : "/iside to read · /iside --clear"} · ${clean(question).split("\n")[0]}`;
-			ctx.ui.setWidget(widget, (_tui, theme) => ({
-				render(width) {
-					return [theme.fg("accent", truncateToWidth(heading, width)),
-						...wrapTextWithAnsi(preview || "…", Math.max(1, width)).slice(-6)];
-				},
-				invalidate() {},
-			}));
-		}
+		const reply: Reply = { question, answer: "", state: "streaming" };
 		try {
 			const context = questionContext(ctx, turns, question);
-			show(true);
+			partial = reply;
+			if (ctx.mode === "tui") {
+				escAt = -Infinity;
+				ctx.ui.setWidget(widget, (ui, theme) => {
+					tui = ui;
+					const keys = editor(ui)?.keybindings ?? getKeybindings();
+					panel = answerPanel(ui, theme, reply, turns.at(-1)?.question, () => ctx.isIdle(),
+						keys, () => read(ctx), () => { stop(); hide(ctx); });
+					return panel;
+				});
+				// One widget per question. Batch deltas with the spinner tick.
+				timer = setInterval(() => tui?.requestRender(), 90);
+				timer.unref?.();
+			}
 			// Direct provider stream only: no agent loop and no tool dispatcher.
 			const stream = ctx.modelRegistry.streamSimple(model, context, {
 				signal: request.signal,
@@ -118,10 +159,7 @@ export function registerInline(pi: ExtensionAPI) {
 			});
 			for await (const event of stream) {
 				if (pending !== request) return;
-				if (event.type === "text_delta") {
-					answer += event.delta;
-					if (Date.now() - lastRender >= 60) { show(true); lastRender = Date.now(); }
-				}
+				if (event.type === "text_delta") reply.answer += event.delta;
 			}
 			const result = await stream.result();
 			if (pending !== request) return;
@@ -131,19 +169,28 @@ export function registerInline(pi: ExtensionAPI) {
 				flush(ctx);
 			}
 			if (result.stopReason === "toolUse" || result.content.some(c => c.type === "toolCall")) {
-				ctx.ui.setWidget(widget, undefined);
 				return ctx.ui.notify("/iside cannot run tools. Nothing was executed. Use /side for independent work.", "warning");
 			}
-			answer = result.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n").trim();
+			const answer = result.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n").trim();
 			if (!answer || result.stopReason !== "stop") throw new Error("Incomplete response");
-			turns = [...turns.slice(-7), { question, answer }];
-			show(false);
+			reply.answer = answer;
+			reply.state = "done";
+			partial = undefined;
+			turns = [...turns.slice(-7), reply];
+			if (ctx.mode !== "tui") ctx.ui.notify(clean(answer), "info");
 		} catch {
 			if (pending !== request) return;
-			ctx.ui.setWidget(widget, undefined);
 			ctx.ui.notify("Inline answer unavailable. Check the model and context, then retry /iside.", "warning");
 		} finally {
-			if (pending === request) pending = undefined;
+			if (pending === request) {
+				pending = undefined;
+				endAnimation();
+				if (reply.state !== "done") {
+					closeReader?.();
+					partial = undefined;
+					hide(ctx);
+				}
+			}
 		}
 	}
 
@@ -155,8 +202,8 @@ export function registerInline(pi: ExtensionAPI) {
 			if (question === "--clear") return reset(ctx);
 			const current = identity(ctx);
 			if (scope !== current) { reset(ctx); scope = current; }
+			if (!question) return read(ctx);
 			if (pending) return ctx.ui.notify("An inline question is in progress. Wait or cancel it first.", "info");
-			if (!question) return read(ctx, turns);
 			if (!ctx.model) return ctx.ui.notify("Select a model first.", "warning");
 			pending = new AbortController();
 			void ask(ctx, question, pending);

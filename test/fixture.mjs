@@ -36,7 +36,20 @@ export async function until(f, label = 'condition') {
 
 export function harness(sm = SessionManager.inMemory(), responder = () => assistant('reply')) {
   const handlers = {}, commands = {}, requests = [], relays = [], users = [], usage = [], warnings = [];
-  let idle = true, widget, key;
+  let idle = true, widget, key, reader;
+  const editor = { actionHandlers: new Map(), isShowingAutocomplete: () => false };
+  const tui = {
+    mode: 'regular', terminal: { rows: 30 }, focus: editor, renders: 0,
+    getFocusedComponent: () => tui.outside ? tui.focus : reader ?? tui.focus, hasOverlay: () => !!reader,
+    requestRender: () => { tui.renders++; },
+    editorKeys: [],
+    showOverlay(component) {
+      if (reader) throw Error('expected a single reader overlay');
+      reader = component;
+      return { hide() { if (reader === component) reader = undefined; } };
+    },
+  };
+  const theme = { fg: (_, s) => s }; const pasted = [];
   const ctx = {
     cwd: sm.getCwd(), mode: 'tui', hasUI: true, sessionManager: sm, isIdle: () => idle,
     model: { id: 'demo', provider: 'demo', contextWindow: 64000 }, thinkingLevel: 'high',
@@ -44,7 +57,9 @@ export function harness(sm = SessionManager.inMemory(), responder = () => assist
     ui: {
       notify: (line, level) => warnings.push([line, level]),
       onTerminalInput: fn => { key = fn; return () => { key = undefined; }; },
-      setWidget: (_, factory) => { widget = factory?.({}, { fg: (_, s) => s }); },
+      setWidget: (_, factory) => { widget = factory?.(tui, theme); },
+      pasteToEditor: s => pasted.push(s),
+      theme,
     },
     modelRegistry: {
       streamSimple(model, context, options) {
@@ -75,7 +90,16 @@ export function harness(sm = SessionManager.inMemory(), responder = () => assist
   emit('session_start');
   return { sm, ctx, pi, handlers, commands, requests, relays, users, usage, warnings, emit,
     ask: question => commands.iside(question, ctx), side: arg => commands.side(arg, ctx),
-    busy: value => { idle = !value; }, key: data => key?.(data),
-    view: () => widget?.render(100).join('\n') ?? '', close: () => emit('session_shutdown'),
+    busy: value => { idle = !value; }, key: data => {
+      const result = key?.(data);
+      if (!result?.consume && reader) {
+        // Pi can restore overlay focus after its terminal listeners run.
+        tui.outside = false;
+        reader.handleInput(data);
+      } else if (!result?.consume) tui.editorKeys.push(data);
+      return result;
+    },
+    tui, editor, theme, pasted, get reader() { return reader; }, get widget() { return widget; },
+    view: (width = 100) => widget?.render(width).join('\n') ?? '', close: () => emit('session_shutdown'),
   };
 }
